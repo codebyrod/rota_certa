@@ -1,0 +1,10 @@
+# Trecho para incluir no docker-compose.yml da raiz (rotacerta/)
+services:
+  front:
+    build: ./front
+    ports:
+      - "5173:5173"
+    environment:
+      VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+    depends_on:
+      - api

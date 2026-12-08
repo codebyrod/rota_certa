@@ -1,0 +1,4 @@
+# Dependências apenas para testes (não entram na imagem de produção).
+-r requirements.txt
+pytest>=8.0,<10.0
+testcontainers[postgres]>=4.8,<5.0

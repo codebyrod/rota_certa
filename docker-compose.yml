@@ -1,0 +1,119 @@
+# =============================================================================
+# RotaCerta · Orquestração local
+#
+# Quatro serviços na rede bridge padrão do Compose:
+#
+#   db        -> PostgreSQL 16 (dados em volume nomeado)
+#   migrate   -> roda `alembic upgrade head` UMA vez e encerra (código 0)
+#   api       -> FastAPI somente leitura (porta 8000)
+#   collector -> worker contínuo que sincroniza o portal com o banco
+#
+# Ordem de subida garantida por `depends_on`:
+#   db (saudável) -> migrate (concluído com sucesso) -> api / collector
+# Assim, só o `migrate` cria tabelas e api/collector nunca disputam o esquema.
+#
+# Uso:  cp .env.example .env   (preencha PORTAL_LOGIN e PORTAL_PASSWORD)
+#       docker compose up --build
+# =============================================================================
+
+name: rotacerta
+
+# Bloco reutilizado pelos três serviços Python (mesma imagem do backend).
+x-backend: &backend
+  build: ./backend
+  image: rotacerta-backend:latest
+  env_file: .env
+
+services:
+  # ---------------------------------------------------------------------------
+  # Banco de dados
+  # ---------------------------------------------------------------------------
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:?Defina POSTGRES_DB no arquivo .env}
+      POSTGRES_USER: ${POSTGRES_USER:?Defina POSTGRES_USER no arquivo .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo .env}
+    volumes:
+      # Volume nomeado: os dados sobrevivem a `docker compose down`
+      # (use `docker compose down -v` para recomeçar com a base vazia).
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      # Exposta apenas em localhost, para inspeção eventual (pgAdmin, DBeaver...).
+      # Se a 6543 já estiver ocupada na sua máquina, defina DB_HOST_PORT no .env.
+      - "127.0.0.1:${DB_HOST_PORT:-6543}:5432"
+    healthcheck:
+      # `$$` evita a interpolação do Compose: a variável é lida dentro do container.
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # Migrations (execução única)
+  # ---------------------------------------------------------------------------
+  migrate:
+    <<: *backend
+    command: ["alembic", "upgrade", "head"]
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # ---------------------------------------------------------------------------
+  # API REST (somente leitura)
+  # ---------------------------------------------------------------------------
+  api:
+    <<: *backend
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    healthcheck:
+      # A imagem slim não tem curl; usamos o próprio Python.
+      # Qualquer resposta diferente de 2xx (ex.: 503) faz o healthcheck falhar.
+      test:
+        - "CMD"
+        - "python"
+        - "-c"
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=3)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Coletor (worker contínuo)
+  # ---------------------------------------------------------------------------
+  collector:
+    <<: *backend
+    command: ["python", "-m", "collector.main"]
+    restart: unless-stopped
+    # Dá tempo para o worker terminar a requisição em andamento ao receber SIGTERM.
+    stop_grace_period: 20s
+    environment:
+      # Logs sem buffer: aparecem em tempo real em `docker compose logs -f collector`.
+      PYTHONUNBUFFERED: "1"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+
+  web:
+      build: ./front
+      image: rotacerta-web:latest
+      env_file: .env
+      restart: unless-stopped
+      environment:
+        VITE_API_BASE_URL: ${VITE_API_BASE_URL:-http://localhost:8000}
+      depends_on:
+        api:
+          condition: service_healthy
+      ports:
+        - "5173:5173"
+volumes:
+  pgdata:
